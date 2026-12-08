@@ -21,11 +21,11 @@ from opaque_keys.edx.keys import CourseKey, UsageKey
 from openedx_catalog.api import get_course_run
 from openedx_catalog.models_api import CourseRun
 from openedx_tagging import api as tagging_api
-from openedx_tagging.api import create_taxonomy, get_ancestor_tags, get_descendant_tags
+from openedx_tagging.api import create_taxonomy, get_ancestor_tags, get_descendant_tags, lock_object_tags_for_deletion
 from openedx_tagging.models import ObjectTag, Tag, Taxonomy
 from openedx_tagging.rules import ObjectTagPermissionItem, UserType
 
-from .data import CriterionDeletionResult, GradedObjectScore, GroupDeletionResult
+from .data import CriterionDeletionResult, EffectiveRule, GradedObjectScore, GroupDeletionResult
 from .models import (
     CompetencyCourseRun,
     CompetencyCriteriaGroup,
@@ -47,6 +47,7 @@ __all__ = [
     "CompetencyCriteriaTree",
     "CompetencyCriterionArchivedError",
     "CriterionDeletionResult",
+    "EffectiveRule",
     "GradedObjectScore",
     "GroupDeletionResult",
     "associate_competency_criterion",
@@ -59,6 +60,7 @@ __all__ = [
     "get_competency_criteria_tree",
     "get_competency_rule_profiles",
     "get_courses_with_live_criteria",
+    "get_effective_competency_rule",
     "is_competency_taxonomy",
     "record_graded_object_statuses",
     "resolve_competency_tag",
@@ -1057,25 +1059,49 @@ def bulk_update_competency_criteria(
         return criteria
 
 
-def _effective_rule(criterion: CompetencyCriterion) -> tuple[str, Any]:
-    """Return (rule_type, payload) for whichever of criterion's profile or override is set."""
+def get_effective_competency_rule(criterion: CompetencyCriterion) -> EffectiveRule:
+    """
+    Return the mastery rule ``criterion`` is graded against: its profile's rule, or its own override.
+
+    This is the rule ``record_graded_object_statuses()`` applies, so callers that show or store a
+    criterion's rule, such as analytics sinks, stay in step with grading. It reads
+    ``criterion.rule_profile`` when one is set, so load it with ``select_related("rule_profile")``
+    to avoid a query per criterion. Archived criteria and archived profiles are returned as they
+    are: this function does not decide whether a criterion is live.
+
+    This is the rule as it stands now, which may not be the one a stored status was earned under:
+    rule edits apply only going forward (ADR-0003, Decision 4) and statuses are never lowered.
+
+    UNSTABLE: see :class:`EffectiveRule`.
+    """
     if criterion.rule_profile_id is not None:
         # The oel_cbe_criterion_profile_xor_override_check constraint guarantees rule_profile is
         # set whenever rule_profile_id is; this assertion only narrows that fact for mypy.
         assert criterion.rule_profile is not None
-        return criterion.rule_profile.rule_type, criterion.rule_profile.rule_payload
-    # Same constraint, the other way around: rule_type_override is set whenever rule_profile_id
+        return EffectiveRule(
+            rule_type=criterion.rule_profile.rule_type,
+            rule_payload=criterion.rule_profile.rule_payload,
+            source="profile",
+            rule_profile_id=criterion.rule_profile_id,
+        )
+    # Same constraint, the other way around: both override fields are set whenever rule_profile_id
     # is not.
     assert criterion.rule_type_override is not None
-    return criterion.rule_type_override, criterion.rule_payload_override
+    assert criterion.rule_payload_override is not None
+    return EffectiveRule(
+        rule_type=criterion.rule_type_override,
+        rule_payload=criterion.rule_payload_override,
+        source="override",
+        rule_profile_id=None,
+    )
 
 
 def record_graded_object_statuses(*, user_id: int, scores: Sequence[GradedObjectScore]) -> int:
     """
     Record a learner's leaf-level competency status for each graded object in ``scores``.
 
-    UNSTABLE: the rollup and learner-status read entry points still to come may change what this
-    function returns without a deprecation cycle.
+    UNSTABLE: the rollup and learner-status read entry points still to come may change this function's
+    behavior or what it returns without a deprecation cycle.
 
     Call this only from inside the same transaction that also writes the grade: this function opens
     no transaction of its own and lets any storage error propagate rather than swallowing it, so the
@@ -1092,7 +1118,13 @@ def record_graded_object_statuses(*, user_id: int, scores: Sequence[GradedObject
     primary-key order within one call, and two calls in one transaction would form two ascending runs
     that can deadlock with a concurrent bulk update.
 
+    The tag association (``ObjectTag``) behind each evaluated criterion is locked against deletion before any
+    status is written, in the same transaction, so that a later removal archives it instead of deleting it.
+    The lock is permanent.
+
     :raises TransactionManagementError: if called outside an atomic block.
+    :raises ObjectTag.DoesNotExist: if a tag association behind an evaluated criterion is removed while this
+        function runs. No status is written, and retrying the grade write is safe.
     """
     # In autocommit mode get_or_create() would commit a leaf row on its own, apart from the grade.
     if not connection.in_atomic_block:
@@ -1116,13 +1148,12 @@ def record_graded_object_statuses(*, user_id: int, scores: Sequence[GradedObject
         .order_by("pk")
     )
 
-    now = datetime.now(tz=timezone.utc)
-    changed = 0
+    criteria_and_statuses_to_record: list[tuple[CompetencyCriterion, MasteryStatus]] = []
     for criterion in criteria:
         fraction = fraction_by_object_id[criterion.object_tag.object_id]
-        rule_type, payload = _effective_rule(criterion)
+        rule = get_effective_competency_rule(criterion)
         try:
-            demonstrated = evaluate_rule(rule_type, payload, fraction)
+            demonstrated = evaluate_rule(rule.rule_type, rule.rule_payload, fraction)
         except ValidationError as exc:
             log.warning(
                 "Skipping CompetencyCriterion %s for user %s on object %s: its rule cannot be applied: %s",
@@ -1130,13 +1161,22 @@ def record_graded_object_statuses(*, user_id: int, scores: Sequence[GradedObject
             )
             continue
         status = MasteryStatus.DEMONSTRATED if demonstrated else MasteryStatus.ATTEMPTED_NOT_DEMONSTRATED
+        criteria_and_statuses_to_record.append((criterion, status))
+
+    # Set the deletion lock before writing any status. Setting it takes a row lock on the association, and a status
+    # insert takes a row lock on its criterion. The tagging app's delete takes those two row locks in the same order,
+    # which prevents a deadlock with it.
+    lock_object_tags_for_deletion({criterion.object_tag_id for criterion, _ in criteria_and_statuses_to_record})
+
+    now = datetime.now(tz=timezone.utc)
+    changed = 0
+    for criterion, status in criteria_and_statuses_to_record:
         changed += raise_status(
             StudentCompetencyCriterionStatus.objects,
             lookup={"user_id": user_id, "criterion_id": criterion.pk},
             status=status,
             now=now,
         )
-
     return changed
 
 
@@ -1343,8 +1383,11 @@ def delete_or_archive_competency_criterion(criterion_id: int, user: UserType) ->
 
     ``ProtectedError`` is a subclass of ``IntegrityError``. Either one rolls this transaction back and
     leaves the criterion in place, and the REST view maps both to a retryable 409, since a second delete
-    archives the criterion. If the DELETE comes first instead, the grade's INSERT waits for it to commit
-    and then fails inside the learner's grade transaction.
+    archives the criterion. If the delete comes first instead, the grade fails inside the learner's grade
+    transaction. When the delete also removes the criterion's ObjectTag, which it does unless another
+    criterion references it, the grade's lock call waits for the delete to commit, finds the ObjectTag
+    gone, and raises ``ObjectTag.DoesNotExist`` before any status is written. Otherwise the grade's status
+    insert waits for the delete to commit and fails the foreign-key check with ``IntegrityError``.
     """
     criterion = CompetencyCriterion.objects.select_related("group__tag__taxonomy", "object_tag").get(pk=criterion_id)
     # The create path only accepts competency tags, and a group's tag never changes, so its taxonomy is set.
