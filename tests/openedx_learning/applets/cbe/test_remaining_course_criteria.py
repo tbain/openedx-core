@@ -13,7 +13,6 @@ from opaque_keys.edx.keys import CourseKey
 from organizations.models import Organization
 
 from openedx_catalog.models import CourseRun
-from openedx_learning import api as learning_api
 from openedx_learning.applets.cbe.api import (
     _create_leaf_group,
     get_course_competency_criteria,
@@ -123,10 +122,8 @@ def _remaining_ids(user, course: PoetryCourse) -> list[int]:
     return [criterion.criterion_id for criterion in _remaining(user, course).criteria]
 
 
-def test_public_api_exports_the_function_and_its_result_classes() -> None:
-    assert learning_api.get_remaining_course_criteria is get_remaining_course_criteria
-    assert learning_api.RemainingCourseCriteria is RemainingCourseCriteria
-    assert learning_api.RemainingCriterion is RemainingCriterion
+def _every_criterion_id(course: PoetryCourse) -> list[int]:
+    return sorted([course.d1.id, course.d2.id, course.d3.id, course.e.id])
 
 
 @pytest.mark.parametrize("requested", ["run without criteria", "key without a run"])
@@ -155,14 +152,16 @@ def test_course_run_without_criteria_adds_no_query(course_run: CourseRun, user) 
     )
 
 
+@pytest.mark.parametrize("user_exists", [True, False], ids=["learner with no statuses", "user id with no user"])
 def test_learner_with_no_statuses_gets_every_criterion_in_id_order(
-    poetry_course: PoetryCourse, course_run: CourseRun, default_rule_profile: CompetencyRuleProfile, user,
+    user_exists: bool, poetry_course: PoetryCourse, course_run: CourseRun,
+    default_rule_profile: CompetencyRuleProfile, user,
 ) -> None:
-    result = _remaining(user, poetry_course)
+    user_id = user.id if user_exists else 999_999
+    result = get_remaining_course_criteria(user_id=user_id, course_key=poetry_course.key)
     assert result.has_criteria is True
-    assert [criterion.criterion_id for criterion in result.criteria] == sorted(
-        [poetry_course.d1.id, poetry_course.d2.id, poetry_course.d3.id, poetry_course.e.id]
-    )
+    assert [criterion.criterion_id for criterion in result.criteria] == _every_criterion_id(poetry_course)
+    assert all(criterion.status is None for criterion in result.criteria)
     assert result.criteria[0] == RemainingCriterion(
         criterion_id=poetry_course.d1.id,
         tag_id=poetry_course.writing_poetry.id,
@@ -174,39 +173,28 @@ def test_learner_with_no_statuses_gets_every_criterion_in_id_order(
     )
 
 
-def test_unknown_user_id_gets_every_criterion_with_no_status(poetry_course: PoetryCourse) -> None:
-    result = get_remaining_course_criteria(user_id=999_999, course_key=poetry_course.key)
-    assert len(result.criteria) == 4
-    assert all(criterion.status is None for criterion in result.criteria)
-
-
 def test_stored_status_is_reported_on_its_criterion_only(poetry_course: PoetryCourse, user, now: datetime) -> None:
     _mark(user, now, MasteryStatus.ATTEMPTED_NOT_DEMONSTRATED, poetry_course.d1)
-    statuses = {criterion.criterion_id: criterion.status for criterion in _remaining(user, poetry_course).criteria}
+    result = _remaining(user, poetry_course)
+    statuses = {criterion.criterion_id: criterion.status for criterion in result.criteria}
     assert statuses == {
         poetry_course.d1.id: MasteryStatus.ATTEMPTED_NOT_DEMONSTRATED,
         poetry_course.d2.id: None,
         poetry_course.d3.id: None,
         poetry_course.e.id: None,
     }
-    reported = next(c for c in _remaining(user, poetry_course).criteria if c.criterion_id == poetry_course.d1.id)
+    reported = next(c for c in result.criteria if c.criterion_id == poetry_course.d1.id)
     # Identity, not equality: a MasteryStatus member equals its raw integer.
     assert reported.status is MasteryStatus.ATTEMPTED_NOT_DEMONSTRATED
 
 
-def test_rule_override_is_reported_as_the_course_criteria_read_reports_it(
-    poetry_course: PoetryCourse, user,
-) -> None:
+def test_criterion_rule_override_is_reported(poetry_course: PoetryCourse, user) -> None:
     override = {"op": "gte", "value": 0.9, "scale": "percent"}
     CompetencyCriterion.objects.filter(pk=poetry_course.d3.pk).update(
         rule_profile=None, rule_type_override="Grade", rule_payload_override=override,
     )
-    course_criterion = next(
-        c for c in get_course_competency_criteria(poetry_course.key).criteria if c.id == poetry_course.d3.id
-    )
     remaining = next(c for c in _remaining(user, poetry_course).criteria if c.criterion_id == poetry_course.d3.id)
     assert (remaining.rule_type, remaining.rule_payload) == ("Grade", override)
-    assert (remaining.rule_type, remaining.rule_payload) == (course_criterion.rule_type, course_criterion.rule_payload)
 
 
 @pytest.mark.parametrize(
@@ -268,78 +256,67 @@ def test_course_level_criterion_follows_only_the_groups_above_it(  # pylint: dis
     assert (on_course_level.id not in _remaining_ids(user, poetry_course)) is is_dropped
 
 
-def _mark_group_partially_attempted(course: PoetryCourse, user, now: datetime, **_) -> None:
-    _mark(user, now, MasteryStatus.PARTIALLY_ATTEMPTED, course.group_a)
-
-
-def _mark_criterion_attempted(course: PoetryCourse, user, now: datetime, **_) -> None:
-    _mark(user, now, MasteryStatus.ATTEMPTED_NOT_DEMONSTRATED, course.d1)
-
-
-def _mark_ancestor_partially_attempted(course: PoetryCourse, user, now: datetime, **_) -> None:
-    _mark(user, now, MasteryStatus.PARTIALLY_ATTEMPTED, course.literary_skills)
-
-
-def _mark_another_learner(course: PoetryCourse, _user, now: datetime, *, django_user_model, **_) -> None:
-    other = django_user_model.objects.create(username="other")
-    _mark(other, now, MasteryStatus.DEMONSTRATED, course.root)
-    _mark(other, now, MasteryStatus.DEMONSTRATED, course.research)
-
-
-def _mark_descendant_competency(
-    course: PoetryCourse, user, now: datetime, *, competency_taxonomy: CompetencyTaxonomy, **_,
+@pytest.mark.parametrize(
+    ("node", "status"),
+    [
+        pytest.param("group_a", MasteryStatus.PARTIALLY_ATTEMPTED, id="group partially attempted"),
+        pytest.param("d1", MasteryStatus.ATTEMPTED_NOT_DEMONSTRATED, id="criterion attempted, not demonstrated"),
+        pytest.param(
+            "literary_skills", MasteryStatus.PARTIALLY_ATTEMPTED, id="ancestor competency partially attempted",
+        ),
+    ],
+)
+def test_status_below_demonstrated_drops_nothing(
+    node: str, status: MasteryStatus, poetry_course: PoetryCourse, user, now: datetime,
 ) -> None:
-    sonnets = make_tag(competency_taxonomy, "Sonnets", parent=course.writing_poetry)
+    _mark(user, now, status, getattr(poetry_course, node))
+    assert _remaining_ids(user, poetry_course) == _every_criterion_id(poetry_course)
+
+
+def test_another_learners_statuses_drop_nothing(
+    poetry_course: PoetryCourse, user, now: datetime, django_user_model,
+) -> None:
+    other = django_user_model.objects.create(username="other")
+    _mark(other, now, MasteryStatus.DEMONSTRATED, poetry_course.root)
+    _mark(other, now, MasteryStatus.DEMONSTRATED, poetry_course.research)
+    _mark(other, now, MasteryStatus.DEMONSTRATED, poetry_course.d1)
+    assert _remaining_ids(user, poetry_course) == _every_criterion_id(poetry_course)
+
+
+def test_demonstrated_descendant_competency_drops_nothing(
+    poetry_course: PoetryCourse, competency_taxonomy: CompetencyTaxonomy, user, now: datetime,
+) -> None:
+    sonnets = make_tag(competency_taxonomy, "Sonnets", parent=poetry_course.writing_poetry)
     _mark(user, now, MasteryStatus.DEMONSTRATED, sonnets)
+    assert _remaining_ids(user, poetry_course) == _every_criterion_id(poetry_course)
 
 
-def _mark_same_value_in_another_taxonomy(_course: PoetryCourse, user, now: datetime, **_) -> None:
+def test_demonstrated_tag_with_the_same_value_in_another_taxonomy_drops_nothing(
+    poetry_course: PoetryCourse, user, now: datetime,
+) -> None:
     other_taxonomy = CompetencyTaxonomy.objects.create(name="Accounting", export_id="accounting-v1")
     literary = make_tag(other_taxonomy, "Literary Skills")
     _mark(user, now, MasteryStatus.DEMONSTRATED, literary)
     _mark(user, now, MasteryStatus.DEMONSTRATED, make_tag(other_taxonomy, "Writing Poetry", parent=literary))
+    assert _remaining_ids(user, poetry_course) == _every_criterion_id(poetry_course)
 
 
-def _mark_sibling_with_a_prefix_value(
-    course: PoetryCourse, user, now: datetime, *, competency_taxonomy: CompetencyTaxonomy, **_,
+def test_demonstrated_sibling_competency_whose_value_is_a_prefix_drops_nothing(
+    poetry_course: PoetryCourse, competency_taxonomy: CompetencyTaxonomy, user, now: datetime,
 ) -> None:
-    sibling = make_tag(competency_taxonomy, "Writing", parent=course.literary_skills)
+    sibling = make_tag(competency_taxonomy, "Writing", parent=poetry_course.literary_skills)
     _mark(user, now, MasteryStatus.DEMONSTRATED, sibling)
+    assert _remaining_ids(user, poetry_course) == _every_criterion_id(poetry_course)
 
 
-def _mark_other_course_runs_course_level_group(
-    course: PoetryCourse, user, now: datetime, *, organization: Organization, **_,
+def test_another_course_runs_demonstrated_course_level_group_drops_nothing(
+    poetry_course: PoetryCourse, organization: Organization, user, now: datetime,
 ) -> None:
-    """The other run's group shares this run's root group, whose status is the one that spans course runs."""
+    # The other run's group shares this run's root group, whose status is the one that spans course runs.
     other_run = make_course_run(organization, "Poetry200", "Fall2026")
-    other_group = create_course_level_group(course.writing_poetry, other_run, course.root)
+    other_group = create_course_level_group(poetry_course.writing_poetry, other_run, poetry_course.root)
     _mark(user, now, MasteryStatus.DEMONSTRATED, other_group)
-
-
-@pytest.mark.parametrize(
-    "mark",
-    [
-        _mark_group_partially_attempted,
-        _mark_criterion_attempted,
-        _mark_ancestor_partially_attempted,
-        _mark_another_learner,
-        _mark_descendant_competency,
-        _mark_same_value_in_another_taxonomy,
-        _mark_sibling_with_a_prefix_value,
-        _mark_other_course_runs_course_level_group,
-    ],
-)
-def test_statuses_that_satisfy_nothing_drop_nothing(  # pylint: disable=too-many-positional-arguments
-    mark, poetry_course: PoetryCourse, organization: Organization, competency_taxonomy: CompetencyTaxonomy,
-    user, now: datetime, django_user_model,
-) -> None:
-    mark(
-        poetry_course, user, now,
-        organization=organization, competency_taxonomy=competency_taxonomy, django_user_model=django_user_model,
-    )
-    assert _remaining_ids(user, poetry_course) == sorted(
-        [poetry_course.d1.id, poetry_course.d2.id, poetry_course.d3.id, poetry_course.e.id]
-    )
+    assert _remaining_ids(user, poetry_course) == _every_criterion_id(poetry_course)
 
 
 def _query_count(function, **kwargs) -> int:

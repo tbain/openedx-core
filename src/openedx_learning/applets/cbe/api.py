@@ -742,17 +742,15 @@ def get_remaining_course_criteria(*, user_id: int, course_key: CourseKey) -> Rem
     0004) can leave a satisfied criterion in the result for a short time.
 
     :param user_id: The learner's user id.
-    :param course_key: The course run, as a plain course key with its branch and version stripped.
+    :param course_key: The course run's key. A branch or version on the key is ignored.
     :return: A :class:`RemainingCourseCriteria`. ``has_criteria`` is False, with an empty ``criteria`` list, when
         the key has no course run or the course run has no live criteria. It is True whenever the course run has at
-        least one live criterion, even if every one has been left out. Each :class:`RemainingCriterion` carries the
-        learner's stored status for the criterion, or None when the learner has none.
+        least one live criterion, even if every one has been left out.
 
     | Ordering by:
     | ``criteria``: ``criterion_id``
 
-    This function adds three queries to those of :func:`get_course_competency_criteria`, or none when the course
-    run has no criteria.
+    The number of queries does not grow with the number of criteria or the depth of the taxonomy.
     """
     course_criteria = get_course_competency_criteria(course_key)
     if not course_criteria.criteria:
@@ -765,22 +763,18 @@ def get_remaining_course_criteria(*, user_id: int, course_key: CourseKey) -> Rem
             user_id=user_id, criterion_id__in=[criterion.id for criterion in course_criteria.criteria],
         ).values_list("criterion_id", "status_id")
     )
-    demonstrated_group_ids = _demonstrated_group_ids(user_id, course_criteria)
-    demonstrated_tag_ids = _demonstrated_tag_ids(user_id, course_criteria)
-    parent_id_by_group_id = {group.id: group.parent_id for group in course_criteria.groups}
-    lineage_ids_by_tag_id = {
-        competency.id: [entry.id for entry in competency.lineage] for competency in course_criteria.competencies
-    }
+    satisfied_group_ids = _satisfied_group_ids(user_id, course_criteria)
+    satisfied_competency_ids = _satisfied_competency_ids(user_id, course_criteria)
 
     remaining = []
     for criterion in course_criteria.criteria:
         tag_id = competency_id_by_group_id[criterion.group_id]
         status_id = statuses.get(criterion.id)
-        if status_id == MasteryStatus.DEMONSTRATED:
-            continue
-        if _group_or_ancestor_in(criterion.group_id, parent_id_by_group_id, demonstrated_group_ids):
-            continue
-        if demonstrated_tag_ids.intersection(lineage_ids_by_tag_id[tag_id]):
+        if (
+            status_id == MasteryStatus.DEMONSTRATED
+            or criterion.group_id in satisfied_group_ids
+            or tag_id in satisfied_competency_ids
+        ):
             continue
         remaining.append(
             RemainingCriterion(
@@ -796,31 +790,45 @@ def get_remaining_course_criteria(*, user_id: int, course_key: CourseKey) -> Rem
     return RemainingCourseCriteria(has_criteria=True, criteria=remaining)
 
 
-def _demonstrated_group_ids(user_id: int, course_criteria: LearnerCourseCriteria) -> set[int]:
-    """Return the ids of the course run's groups that the learner has Demonstrated."""
-    return set(
+def _satisfied_group_ids(user_id: int, course_criteria: LearnerCourseCriteria) -> set[int]:
+    """Return the ids of the course run's groups that are Demonstrated for the learner or sit under one that is."""
+    demonstrated_group_ids = set(
         StudentCompetencyCriteriaGroupStatus.objects.filter(
             user_id=user_id,
             status_id=MasteryStatus.DEMONSTRATED,
             group_id__in=[group.id for group in course_criteria.groups],
         ).values_list("group_id", flat=True)
     )
+    parent_id_by_group_id = {group.id: group.parent_id for group in course_criteria.groups}
+    return {
+        group.id
+        for group in course_criteria.groups
+        if _group_or_ancestor_in(group.id, parent_id_by_group_id, demonstrated_group_ids)
+    }
 
 
-def _demonstrated_tag_ids(user_id: int, course_criteria: LearnerCourseCriteria) -> set[int]:
-    """Return the ids of the tags in the competencies' lineages that the learner has Demonstrated."""
-    lineage_tag_ids = {entry.id for competency in course_criteria.competencies for entry in competency.lineage}
-    return set(
+def _satisfied_competency_ids(user_id: int, course_criteria: LearnerCourseCriteria) -> set[int]:
+    """Return the ids of the course run's competencies whose lineage holds a competency the learner has Demonstrated."""
+    lineage_ids_by_tag_id = {
+        competency.id: [entry.id for entry in competency.lineage] for competency in course_criteria.competencies
+    }
+    lineage_tag_ids = {tag_id for lineage_ids in lineage_ids_by_tag_id.values() for tag_id in lineage_ids}
+    demonstrated_tag_ids = set(
         StudentCompetencyStatus.objects.filter(
             user_id=user_id, status_id=MasteryStatus.DEMONSTRATED, tag_id__in=lineage_tag_ids,
         ).values_list("tag_id", flat=True)
     )
+    return {
+        tag_id
+        for tag_id, lineage_ids in lineage_ids_by_tag_id.items()
+        if demonstrated_tag_ids.intersection(lineage_ids)
+    }
 
 
 def _group_or_ancestor_in(
     group_id: int, parent_id_by_group_id: Mapping[int, int | None], group_ids: set[int],
 ) -> bool:
-    """Return True if `group_id`, or a group above it in `parent_id_by_group_id`, is in `group_ids`."""
+    """Return True if ``group_id``, or a group above it in ``parent_id_by_group_id``, is in ``group_ids``."""
     current: int | None = group_id
     while current is not None:
         if current in group_ids:
