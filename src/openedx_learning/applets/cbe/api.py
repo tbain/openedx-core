@@ -4,7 +4,7 @@ Public API for Competency-Based Education (CBE).
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -37,6 +37,8 @@ from .data import (
     LearnerCriterion,
     LearnerLineageEntry,
     LearnerTaxonomy,
+    RemainingCourseCriteria,
+    RemainingCriterion,
 )
 from .models import (
     CompetencyCourseRun,
@@ -48,6 +50,7 @@ from .models import (
     MasteryStatus,
     StudentCompetencyCriteriaGroupStatus,
     StudentCompetencyCriterionStatus,
+    StudentCompetencyStatus,
 )
 from .rollup import roll_up_competency_statuses
 from .rule_payloads import evaluate_rule
@@ -68,6 +71,8 @@ __all__ = [
     "LearnerCriterion",
     "LearnerLineageEntry",
     "LearnerTaxonomy",
+    "RemainingCourseCriteria",
+    "RemainingCriterion",
     "associate_competency_criterion",
     "bulk_update_competency_criteria",
     "create_competency_criterion",
@@ -80,6 +85,7 @@ __all__ = [
     "get_course_competency_criteria",
     "get_courses_with_live_criteria",
     "get_effective_competency_rule",
+    "get_remaining_course_criteria",
     "is_competency_taxonomy",
     "record_graded_object_statuses",
     "resolve_competency_tag",
@@ -710,6 +716,117 @@ def get_course_competency_criteria(course_key: CourseKey) -> LearnerCourseCriter
         ],
         criteria=learner_criteria,
     )
+
+
+def get_remaining_course_criteria(*, user_id: int, course_key: CourseKey) -> RemainingCourseCriteria:
+    """
+    Return the criteria of one course run that a learner has still to complete.
+
+    UNSTABLE: the recommended next action endpoint that will call this function, and its frontend
+    (https://github.com/openedx/openedx-core/issues/755), are still to come, so what it returns may change without
+    a deprecation cycle.
+
+    This function checks no permission; the caller decides whose criteria may be read.
+
+    The criteria considered are exactly those that :func:`get_course_competency_criteria` returns for the course
+    run. A criterion is left out of the result when any of these holds:
+
+    * the learner's stored status for the criterion is Demonstrated;
+    * the learner's stored status for the criterion's group, or for any group above it in the course run's tree,
+      is Demonstrated;
+    * the learner's stored status for the criterion's competency, or for any of that competency's ancestor
+      competencies, is Demonstrated.
+
+    A root group's status and a competency's status are not specific to one course run, so work done in another
+    course run can leave a criterion out. Statuses are read as stored: a roll-up that is still in flight (see ADR
+    0004) can leave a satisfied criterion in the result for a short time.
+
+    :param user_id: The learner's user id.
+    :param course_key: The course run, as a plain course key with its branch and version stripped.
+    :return: A :class:`RemainingCourseCriteria`. ``has_criteria`` is False, with an empty ``criteria`` list, when
+        the key has no course run or the course run has no live criteria. It is True whenever the course run has at
+        least one live criterion, even if every one has been left out. Each :class:`RemainingCriterion` carries the
+        learner's stored status for the criterion, or None when the learner has none.
+
+    | Ordering by:
+    | ``criteria``: ``criterion_id``
+
+    This function adds three queries to those of :func:`get_course_competency_criteria`, or none when the course
+    run has no criteria.
+    """
+    course_criteria = get_course_competency_criteria(course_key)
+    if not course_criteria.criteria:
+        return RemainingCourseCriteria(has_criteria=False, criteria=[])
+
+    competency_names = {competency.id: competency.name for competency in course_criteria.competencies}
+    competency_id_by_group_id = {group.id: group.tag_id for group in course_criteria.groups}
+    statuses = dict(
+        StudentCompetencyCriterionStatus.objects.filter(
+            user_id=user_id, criterion_id__in=[criterion.id for criterion in course_criteria.criteria],
+        ).values_list("criterion_id", "status_id")
+    )
+    demonstrated_group_ids = _demonstrated_group_ids(user_id, course_criteria)
+    demonstrated_tag_ids = _demonstrated_tag_ids(user_id, course_criteria)
+    parent_id_by_group_id = {group.id: group.parent_id for group in course_criteria.groups}
+    lineage_ids_by_tag_id = {
+        competency.id: [entry.id for entry in competency.lineage] for competency in course_criteria.competencies
+    }
+
+    remaining = []
+    for criterion in course_criteria.criteria:
+        tag_id = competency_id_by_group_id[criterion.group_id]
+        status_id = statuses.get(criterion.id)
+        if status_id == MasteryStatus.DEMONSTRATED:
+            continue
+        if _group_or_ancestor_in(criterion.group_id, parent_id_by_group_id, demonstrated_group_ids):
+            continue
+        if demonstrated_tag_ids.intersection(lineage_ids_by_tag_id[tag_id]):
+            continue
+        remaining.append(
+            RemainingCriterion(
+                criterion_id=criterion.id,
+                tag_id=tag_id,
+                competency_name=competency_names[tag_id],
+                object_id=criterion.object_id,
+                status=None if status_id is None else MasteryStatus(status_id),
+                rule_type=criterion.rule_type,
+                rule_payload=criterion.rule_payload,
+            )
+        )
+    return RemainingCourseCriteria(has_criteria=True, criteria=remaining)
+
+
+def _demonstrated_group_ids(user_id: int, course_criteria: LearnerCourseCriteria) -> set[int]:
+    """Return the ids of the course run's groups that the learner has Demonstrated."""
+    return set(
+        StudentCompetencyCriteriaGroupStatus.objects.filter(
+            user_id=user_id,
+            status_id=MasteryStatus.DEMONSTRATED,
+            group_id__in=[group.id for group in course_criteria.groups],
+        ).values_list("group_id", flat=True)
+    )
+
+
+def _demonstrated_tag_ids(user_id: int, course_criteria: LearnerCourseCriteria) -> set[int]:
+    """Return the ids of the tags in the competencies' lineages that the learner has Demonstrated."""
+    lineage_tag_ids = {entry.id for competency in course_criteria.competencies for entry in competency.lineage}
+    return set(
+        StudentCompetencyStatus.objects.filter(
+            user_id=user_id, status_id=MasteryStatus.DEMONSTRATED, tag_id__in=lineage_tag_ids,
+        ).values_list("tag_id", flat=True)
+    )
+
+
+def _group_or_ancestor_in(
+    group_id: int, parent_id_by_group_id: Mapping[int, int | None], group_ids: set[int],
+) -> bool:
+    """Return True if `group_id`, or a group above it in `parent_id_by_group_id`, is in `group_ids`."""
+    current: int | None = group_id
+    while current is not None:
+        if current in group_ids:
+            return True
+        current = parent_id_by_group_id.get(current)
+    return False
 
 
 def _create_leaf_group(

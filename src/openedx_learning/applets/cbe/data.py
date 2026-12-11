@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, Literal
 
+from .models import MasteryStatus
+
 
 @dataclass(frozen=True, kw_only=True, slots=True)
 class GradedObjectScore:
@@ -193,3 +195,40 @@ class LearnerCourseCriteria:
     competencies: list[LearnerCompetency]
     groups: list[LearnerCriteriaGroup]
     criteria: list[LearnerCriterion]
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class RemainingCriterion:
+    """
+    One criterion of a course run that a learner has still to complete.
+
+    ``tag_id`` is the id of the competency the criterion belongs to, and ``competency_name`` is that competency's
+    name. ``object_id`` is the ``object_id`` of the criterion's ObjectTag, which the authoring API requires to be a
+    usage key. ``status`` is the learner's stored status for the criterion, or None when the learner has none.
+    ``rule_type`` and ``rule_payload`` are the effective rule, as in :class:`LearnerCriterion`.
+
+    UNSTABLE: see :func:`openedx_learning.applets.cbe.api.get_remaining_course_criteria`.
+    """
+
+    criterion_id: int
+    tag_id: int
+    competency_name: str
+    object_id: str
+    status: MasteryStatus | None
+    rule_type: str
+    rule_payload: Mapping[str, Any]
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class RemainingCourseCriteria:
+    """
+    The criteria of one course run that a learner has still to complete.
+
+    ``has_criteria`` is False when the course run has no live competency criteria at all, whatever the learner has
+    done. ``criteria`` is ordered by ``criterion_id``.
+
+    UNSTABLE: see :func:`openedx_learning.applets.cbe.api.get_remaining_course_criteria`.
+    """
+
+    has_criteria: bool
+    criteria: list[RemainingCriterion]
